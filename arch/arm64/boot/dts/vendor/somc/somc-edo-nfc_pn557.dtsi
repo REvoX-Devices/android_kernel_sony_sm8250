@@ -33,3 +33,32 @@
 	};
 };
 
+/* eSE on SPI (QUP0), power and chip select are GPIOs */
+&qupv3_se0_spi {
+	pinctrl-0 = <&sm_gpio_28 &sm_gpio_29 &sm_gpio_30>;
+	pinctrl-1 = <&sm_gpio_28_sleep &sm_gpio_29 &sm_gpio_30>;
+	nxp,ese-pwr = <&tlmm 8 0x00>;
+	nxp,ese-cs = <&tlmm 31 0x00>;
+	status = "okay";
+
+	dev@0 {
+		compatible = "nxp,p61";
+		reg = <0>;
+		spi-max-frequency = <30000000>;
+	};
+};
+
+&tlmm {
+	sm_gpio_28_sleep: sm_gpio_28_sleep {
+		mux {
+			pins = "gpio28";
+			function = "gpio";
+		};
+
+		config {
+			pins = "gpio28";
+			drive-strength = <2>;
+			output-low;
+		};
+	};
+};
