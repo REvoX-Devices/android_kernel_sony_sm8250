@@ -6,12 +6,15 @@
 
 #include <linux/clk.h>
 #include <linux/dmaengine.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gpio.h>
 #include <linux/interrupt.h>
 #include <linux/ipc_logging.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_gpio.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <linux/qcom-geni-se.h>
@@ -168,7 +171,60 @@ struct spi_geni_master {
 	int set_cs_sb_delay; /*SB PIPE Delay */
 	int set_pre_cmd_dly; /*Pre command Delay */
 	bool use_fixed_timeout;
+	/*
+	 * NXP eSE on this bus: its power supply and chip select are plain GPIOs
+	 * ("nxp,ese-pwr" / "nxp,ese-cs" on the controller node).
+	 */
+	bool has_ese;
+	int ese_pwr_gpio;
+	int ese_cs_gpio;
 };
+
+static void spi_geni_ese_cs(struct spi_geni_master *mas, bool assert)
+{
+	if (mas->has_ese)
+		gpio_set_value(mas->ese_cs_gpio, !assert);
+}
+
+static void spi_geni_ese_power(struct spi_geni_master *mas, bool on)
+{
+	if (!mas->has_ese)
+		return;
+
+	if (on) {
+		gpio_set_value(mas->ese_pwr_gpio, 1);
+		usleep_range(10000, 12000);
+		spi_geni_ese_cs(mas, false);
+	} else {
+		/* Do not drive CS high into an unpowered eSE */
+		gpio_set_value(mas->ese_cs_gpio, 0);
+		gpio_set_value(mas->ese_pwr_gpio, 0);
+	}
+}
+
+static int spi_geni_ese_init(struct spi_geni_master *mas,
+			     struct device_node *np)
+{
+	int ret;
+
+	if (!of_find_property(np, "nxp,ese-cs", NULL))
+		return 0;
+
+	mas->ese_pwr_gpio = of_get_named_gpio(np, "nxp,ese-pwr", 0);
+	mas->ese_cs_gpio = of_get_named_gpio(np, "nxp,ese-cs", 0);
+	if (!gpio_is_valid(mas->ese_pwr_gpio) ||
+	    !gpio_is_valid(mas->ese_cs_gpio))
+		return -EINVAL;
+
+	/* Not requested: the NFC driver also uses the eSE power GPIO */
+	ret = gpio_direction_output(mas->ese_pwr_gpio, 0);
+	if (!ret)
+		ret = gpio_direction_output(mas->ese_cs_gpio, 0);
+	if (!ret)
+		mas->has_ese = true;
+
+	return ret;
+}
 
 static struct spi_master *get_spi_master(struct device *dev)
 {
@@ -1288,6 +1344,8 @@ static int spi_geni_transfer_one(struct spi_master *spi,
 	GENI_SE_DBG(mas->ipc, false, mas->dev,
 			"current xfer_timeout:%lu ms.\n", xfer_timeout);
 
+	spi_geni_ese_cs(mas, true);
+
 	if (mas->cur_xfer_mode != GSI_DMA) {
 		reinit_completion(&mas->xfer_done);
 		ret = setup_fifo_xfer(xfer, mas, slv->mode, spi);
@@ -1366,13 +1424,16 @@ static int spi_geni_transfer_one(struct spi_master *spi,
 			}
 		}
 	}
+	spi_geni_ese_cs(mas, false);
 	return ret;
 err_gsi_geni_transfer_one:
 	geni_se_dump_dbg_regs(&mas->spi_rsc, mas->base, mas->ipc);
 	dmaengine_terminate_all(mas->tx);
+	spi_geni_ese_cs(mas, false);
 	return ret;
 err_fifo_geni_transfer_one:
 	handle_fifo_timeout(mas, xfer);
+	spi_geni_ese_cs(mas, false);
 	return ret;
 }
 
@@ -1714,6 +1775,12 @@ static int spi_geni_probe(struct platform_device *pdev)
 		geni_mas->set_pre_cmd_dly = geni_mas->set_cs_sb_delay;
 	}
 
+	ret = spi_geni_ese_init(geni_mas, pdev->dev.of_node);
+	if (ret) {
+		dev_err(&pdev->dev, "Failed to set up eSE GPIOs: %d\n", ret);
+		goto spi_geni_probe_err;
+	}
+
 	geni_mas->phys_addr = res->start;
 	geni_mas->size = resource_size(res);
 	geni_mas->base = devm_ioremap(&pdev->dev, res->start,
@@ -1791,6 +1858,8 @@ static int spi_geni_runtime_suspend(struct device *dev)
 	struct spi_master *spi = get_spi_master(dev);
 	struct spi_geni_master *geni_mas = spi_master_get_devdata(spi);
 
+	spi_geni_ese_power(geni_mas, false);
+
 	if (geni_mas->shared_ee)
 		goto exit_rt_suspend;
 
@@ -1812,6 +1881,8 @@ static int spi_geni_runtime_resume(struct device *dev)
 	int ret = 0;
 	struct spi_master *spi = get_spi_master(dev);
 	struct spi_geni_master *geni_mas = spi_master_get_devdata(spi);
+
+	spi_geni_ese_power(geni_mas, true);
 
 	if (geni_mas->shared_ee)
 		goto exit_rt_resume;
