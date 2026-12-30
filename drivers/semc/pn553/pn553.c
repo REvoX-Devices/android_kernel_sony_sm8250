@@ -420,9 +420,23 @@ static int set_nfc_pid(unsigned long arg)
     return 0;
 }
 
+/*
+ * Newer NXP userspace (the stock HAL / eSE libraries) encodes the argument as
+ * long, the older one as int. The size does not matter for the handling, so
+ * accept both by normalizing it.
+ */
+static unsigned int pn544_normalize_cmd(unsigned int cmd)
+{
+    if (_IOC_TYPE(cmd) != PN544_MAGIC)
+        return cmd;
+    return _IOC(_IOC_DIR(cmd), PN544_MAGIC, _IOC_NR(cmd),
+                _IOC_NR(cmd) == 0x0B ? sizeof(long) : sizeof(int));
+}
+
 long  pn544_dev_ioctl(struct file *filp, unsigned int cmd,
         unsigned long arg)
 {
+    cmd = pn544_normalize_cmd(cmd);
     pr_info("%s :enter cmd = %u, arg = %ld\n", __func__, cmd, arg);
 
     /* Free pass autobahn area, not protected. Use it carefullly. START */
